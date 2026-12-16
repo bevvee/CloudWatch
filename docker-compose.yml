@@ -1,0 +1,43 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: coldwatch
+      POSTGRES_USER: coldwatch
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U coldwatch']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  web:
+    build: ./web
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://coldwatch:${DB_PASSWORD}@db:5432/coldwatch
+    command: sh -c 'python manage.py migrate && gunicorn coldwatch.wsgi:application --bind 0.0.0.0:8000'
+    ports: ['8000:8000']
+    depends_on:
+      db: {condition: service_healthy}
+  mqtt:
+    build: ./web
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://coldwatch:${DB_PASSWORD}@db:5432/coldwatch
+    command: python manage.py mqtt_worker
+    restart: on-failure
+    depends_on: [web, mosquitto]
+  mosquitto:
+    image: eclipse-mosquitto:2
+    env_file: .env
+    user: root
+    entrypoint: ['/bin/sh','-c','mosquitto_passwd -b -c /tmp/passwd "$$MQTT_USER" "$$MQTT_PASSWORD" && chmod 644 /tmp/passwd && mosquitto -c /mosquitto/config/mosquitto.conf']
+    volumes: ['./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro']
+    ports: ['1883:1883']
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    command: serve
+    ports: ['127.0.0.1:8080:80']
+volumes:
+  db:
