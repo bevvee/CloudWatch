@@ -29,12 +29,23 @@ services:
     restart: on-failure
     depends_on: [web, mosquitto]
   mosquitto:
-    image: eclipse-mosquitto:2
-    env_file: .env
-    user: root
-    entrypoint: ['/bin/sh','-c','mosquitto_passwd -b -c /tmp/passwd "$$MQTT_USER" "$$MQTT_PASSWORD" && chmod 644 /tmp/passwd && mosquitto -c /mosquitto/config/mosquitto.conf']
-    volumes: ['./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro']
-    ports: ['1883:1883']
+      image: eclipse-mosquitto:2
+      env_file: .env
+      user: root
+      restart: unless-stopped
+      entrypoint:
+        - /bin/sh
+        - -c
+        - |
+          rm -f /tmp/passwd &&
+          mosquitto_passwd -b -c /tmp/passwd "$$MQTT_USER" "$$MQTT_PASSWORD" &&
+          chown mosquitto:mosquitto /tmp/passwd &&
+          chmod 0700 /tmp/passwd &&
+          exec mosquitto -c /mosquitto/config/mosquitto.conf
+      volumes:
+        - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      ports:
+        - "1883:1883"
   ntfy:
     image: binwiederhier/ntfy:latest
     command: serve
