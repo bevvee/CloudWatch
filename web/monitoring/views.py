@@ -1,11 +1,12 @@
-from datetime import timedelta
+from datetime import datetime,timedelta
 from django.conf import settings
-from django.contrib.auth.decorators import login_required,user_passes_test
+from django.contrib.auth.decorators import login_required
 from django.contrib.auth import logout
 from django.db.models import Q
 from django.http import JsonResponse,HttpResponseForbidden
 from django.shortcuts import render,get_object_or_404,redirect
 from django.utils import timezone
+from django.utils.dateparse import parse_date,parse_time
 from django.views.decorators.http import require_POST
 from rest_framework import generics,status
 from rest_framework.decorators import api_view,permission_classes,authentication_classes
@@ -35,16 +36,17 @@ def history(request):return render(request,'monitoring/history.html',{'readings'
 @login_required
 def notifications(request):return render(request,'monitoring/notifications.html',{'notifications':Notification.objects.filter(user=request.user).select_related('incident')[:100]})
 @login_required
-@user_passes_test(lambda u:u.groups.filter(name="MANAGER").exists() and not u.is_superuser)
 def configuration(request):
  config=current_settings()
+ can_configure=request.user.groups.filter(name="MANAGER").exists() and not request.user.is_superuser
  if request.method=='POST':
+  if not can_configure:return HttpResponseForbidden('Seul un manager peut modifier la configuration.')
   try:
    low=float(request.POST['min_temp']);high=float(request.POST['max_temp']);stale=int(request.POST['stale_minutes'])
    if low>=high or stale<1 or stale>10080:raise ValueError()
   except (ValueError,KeyError):return render(request,'monitoring/config.html',{'config':config,'error':'Valeurs invalides : minimum inférieur au maximum, délai entre 1 et 10080.'})
   config.min_temp=low;config.max_temp=high;config.stale_minutes=stale;config.save();return redirect('dashboard')
- return render(request,'monitoring/config.html',{'config':config})
+ return render(request,'monitoring/config.html',{'config':config,'can_configure':can_configure})
 @require_POST
 @login_required
 def acknowledge(request,pk):
@@ -171,6 +173,27 @@ def mobile_login(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def analytics(request):
+ if 'start_date' in request.query_params or 'end_date' in request.query_params or 'start_time' in request.query_params or 'end_time' in request.query_params:
+  start_date=parse_date(request.query_params.get('start_date',''))
+  end_date=parse_date(request.query_params.get('end_date',''))
+  start_time_value=request.query_params.get('start_time','')
+  end_time_value=request.query_params.get('end_time','')
+  try:
+   start_time=parse_time(start_time_value) if start_time_value else None
+   end_time=parse_time(end_time_value) if end_time_value else None
+  except ValueError:
+   return Response({'detail':'Dates ou heures invalides'},status=400)
+  if not start_date or not end_date or (start_time_value and not start_time) or (end_time_value and not end_time):
+   return Response({'detail':'Dates ou heures invalides'},status=400)
+  start_at=timezone.make_aware(datetime.combine(start_date,start_time or datetime.min.time()))
+  if end_time:
+   end_at=timezone.make_aware(datetime.combine(end_date,end_time))+timedelta(minutes=1)
+  else:
+   end_at=timezone.make_aware(datetime.combine(end_date+timedelta(days=1),datetime.min.time()))
+  if start_at>=end_at:
+   return Response({'detail':'La période sélectionnée est invalide'},status=400)
+  rows=list(Reading.objects.filter(created_at__gte=start_at,created_at__lt=end_at).order_by('-created_at')[:5000]);rows.reverse()
+  return Response(ReadingSerializer(rows,many=True).data)
  hours={'1':1,'24':24,'168':168}.get(request.query_params.get('hours'),24)
  rows=list(Reading.objects.filter(created_at__gte=timezone.now()-timedelta(hours=hours)).order_by('-created_at')[:5000]);rows.reverse()
  return Response(ReadingSerializer(rows,many=True).data)
