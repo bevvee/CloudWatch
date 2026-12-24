@@ -4,28 +4,29 @@
 
 {% block content %}
 
-{% if user.is_authenticated and user.is_superuser %}
+{% if is_admin %}
 
 <section class="panel">
 
     <div class="panel-head">
         <div>
             <h3>Créer un compte utilisateur</h3>
-            <p>Ajouter un manager ou un technicien.</p>
+            <p>Ajouter un administrateur ou un technicien.</p>
         </div>
     </div>
 
     <form method="post">
         {% csrf_token %}
 
+        {% if error %}<p role="alert">{{ error }}</p>{% endif %}
         {{ form.as_p }}
 
         <div class="form-group">
             <label for="role">Rôle utilisateur</label>
 
             <select name="role" id="role" required>
-                <option value="MANAGER">Manager</option>
                 <option value="TECHNICIAN">Technicien</option>
+                <option value="ADMIN">Administrateur</option>
             </select>
         </div>
 

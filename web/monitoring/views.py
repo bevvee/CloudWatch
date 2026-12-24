@@ -1,3 +1,4 @@
+from django.core.exceptions import PermissionDenied
 from datetime import datetime,timedelta
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
@@ -16,6 +17,8 @@ from rest_framework.authentication import SessionAuthentication
 from .models import Reading,Incident,Comment,Event,Notification,Settings
 from .serializers import ReadingSerializer,IncidentSerializer,CommentSerializer,NotificationSerializer
 from .services import record_measurement,current_settings
+
+from .roles import is_admin
 
 def operator(user):return user.is_authenticated and user.groups.filter(name='TECHNICIAN').exists() and not user.is_superuser
 @login_required
@@ -38,13 +41,13 @@ def notifications(request):return render(request,'monitoring/notifications.html'
 @login_required
 def configuration(request):
  config=current_settings()
- can_configure=request.user.groups.filter(name="MANAGER").exists() and not request.user.is_superuser
+ can_configure=is_admin(request.user)
  if request.method=='POST':
-  if not can_configure:return HttpResponseForbidden('Seul un manager peut modifier la configuration.')
+  if not can_configure:return HttpResponseForbidden('Seul un administrateur peut modifier la configuration.')
   try:
    low=float(request.POST['min_temp']);high=float(request.POST['max_temp']);stale=int(request.POST['stale_minutes'])
    if low>=high or stale<1 or stale>10080:raise ValueError()
-  except (ValueError,KeyError):return render(request,'monitoring/config.html',{'config':config,'error':'Valeurs invalides : minimum inférieur au maximum, délai entre 1 et 10080.'})
+  except (ValueError,KeyError):return render(request,'monitoring/config.html',{'config':config,'can_configure':can_configure,'error':'Valeurs invalides : minimum inférieur au maximum, délai entre 1 et 10080.'})
   config.min_temp=low;config.max_temp=high;config.stale_minutes=stale;config.save();return redirect('dashboard')
  return render(request,'monitoring/config.html',{'config':config,'can_configure':can_configure})
 @require_POST
@@ -120,13 +123,7 @@ from django.contrib.auth import authenticate
 @login_required
 def accounts(request):
 
-    # Check administrator permissions
-    is_admin = (
-        request.user.is_superuser
-        or request.user.groups.filter(name="ADMIN").exists()
-    )
-
-    if not is_admin:
+    if not is_admin(request.user):
         raise PermissionDenied(
             "Seul l'administrateur peut créer des comptes."
         )
@@ -138,7 +135,7 @@ def accounts(request):
 
         role = request.POST.get("role")
 
-        if role not in ["MANAGER", "TECHNICIAN"]:
+        if role not in ["ADMIN", "TECHNICIAN"]:
             error = "Rôle utilisateur invalide."
 
         elif form.is_valid():
@@ -161,7 +158,6 @@ def accounts(request):
         {
             "form": form,
             "error": error,
-            "is_admin": is_admin,
         }
     )
 @api_view(['POST'])

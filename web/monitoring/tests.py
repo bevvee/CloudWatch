@@ -50,33 +50,48 @@ class AnalyticsTests(TestCase):
 
 @override_settings(STORAGES={'staticfiles':{'BACKEND':'django.contrib.staticfiles.storage.StaticFilesStorage'}})
 class ConfigurationAccessTests(TestCase):
- def test_superuser_can_open_configuration_read_only(self):
-  user=User.objects.create_superuser(username='admin',password='test-pass-123')
+ def test_technician_read_only(self):
+  user=User.objects.create_user(username='tech')
+  user.groups.add(Group.objects.create(name='TECHNICIAN'))
   self.client.force_login(user)
+  self.assertContains(self.client.get('/configuration/'),'Consultation uniquement')
+  self.assertEqual(self.client.post('/configuration/',{}).status_code,403)
+  self.assertEqual(self.client.get('/accounts/').status_code,403)
 
-  response=self.client.get('/configuration/')
+ def test_admin_access_and_alerts(self):
+  from .services import record_measurement
+  admin=User.objects.create_user(username='admin')
+  admin.groups.add(Group.objects.create(name='ADMIN'))
+  root=User.objects.create_superuser(username='root',password='test-pass-123')
+  for user in (admin,root):
+   self.client.force_login(user)
+   self.assertContains(self.client.get('/accounts/'),'value="ADMIN"')
+   self.assertContains(self.client.get('/configuration/'),'name="min_temp"')
+   response=self.client.post('/configuration/',{'min_temp':'1','max_temp':'9','stale_minutes':'60'})
+   self.assertEqual(response.status_code,302)
+  record_measurement({'temp':12,'hum':55})
+  self.assertCountEqual(Notification.objects.values_list('user_id',flat=True),[admin.pk,root.pk])
 
-  self.assertEqual(response.status_code,200)
-  self.assertContains(response,'Consultation uniquement')
-  self.assertNotContains(response,'name="min_temp"')
+ def test_merge_existing_roles(self):
+  from importlib import import_module
+  from django.apps import apps
+  from django.db import connection
+  from types import SimpleNamespace
+  old=Group.objects.create(name='MANAGER')
+  admin=Group.objects.create(name='ADMIN')
+  user=User.objects.create_user(username='legacy')
+  user.groups.add(old)
+  migration=import_module('monitoring.migrations.0002_merge_manager_into_admin')
+  migration.merge_roles(apps,SimpleNamespace(connection=connection))
+  self.assertFalse(Group.objects.filter(name='MANAGER').exists())
+  self.assertTrue(user.groups.filter(pk=admin.pk).exists())
 
- def test_superuser_cannot_change_configuration(self):
-  user=User.objects.create_superuser(username='admin',password='test-pass-123')
+ def test_create_admin_and_reject_old_role(self):
+  user=User.objects.create_user(username='creator')
+  user.groups.add(Group.objects.create(name='ADMIN'))
   self.client.force_login(user)
-
-  response=self.client.post('/configuration/',{'min_temp':'1','max_temp':'9','stale_minutes':'60'})
-
-  self.assertEqual(response.status_code,403)
-
- def test_manager_can_open_and_update_configuration(self):
-  user=User.objects.create_user(username='manager',password='test-pass-123')
-  group=Group.objects.create(name='MANAGER')
-  user.groups.add(group)
-  self.client.force_login(user)
-
-  page=self.client.get('/configuration/')
-  response=self.client.post('/configuration/',{'min_temp':'1','max_temp':'9','stale_minutes':'60'})
-
-  self.assertEqual(page.status_code,200)
-  self.assertContains(page,'name="min_temp"')
-  self.assertEqual(response.status_code,302)
+  data={'username':'newuser','password1':'Example!833tPQ','password2':'Example!833tPQ'}
+  self.assertEqual(self.client.post('/accounts/',dict(data,role='MANAGER')).status_code,200)
+  self.assertFalse(User.objects.filter(username='newuser').exists())
+  self.assertEqual(self.client.post('/accounts/',dict(data,role='ADMIN')).status_code,302)
+  self.assertTrue(User.objects.filter(username='newuser',groups__name='ADMIN',is_superuser=False).exists())

@@ -1,91 +1,122 @@
 # ColdWatch — Surveillance frigorifique IoT
 
-Projet Django REST Framework + interface web Django Templates, prêt à configurer pour PythonAnywhere.
+ColdWatch collecte la température et l’humidité d’une enceinte frigorifique. Le tableau de bord Django et l’application mobile Expo permettent de consulter les mesures et de suivre les incidents.
 
-## Fonctionnalités
-- Tableau de bord responsive, deux cartes température/humidité, historique graphique (8 valeurs maximum), rafraîchissement chaque minute.
-- Mesures JSON reçues depuis ESP8266 / DHT11 toutes les 20 minutes.
-- Détection d'excursions, création automatique d'incident, journal d'événements.
-- Notifications **dans l'application** pour les trois premiers utilisateurs actifs du groupe `Operateurs`.
-- Acquittement, commentaires, clôture et suivi des incidents.
-- Détection visuelle de l'absence de données lorsque le tableau de bord est consulté.
-- Connexion utilisateurs, administration et paramètres configurables.
+## Démarrage avec Docker Compose
 
-## Installation locale (Windows PowerShell)
+Installez Docker Desktop avec Docker Compose v2 et démarrez Docker. Exécutez les commandes PowerShell depuis la racine du dépôt, à côté de `docker-compose.yml`.
+
+### 1. Préparer la configuration
+
 ```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-Copy-Item .env.example .env
-# MODIFIER .env AVANT DE DÉMARRER
-python manage.py migrate
-python manage.py setup_operators
-python manage.py createsuperuser
-python manage.py runserver 172.25.96.1:8000
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
 ```
 
-Créer trois comptes actifs dans `/admin/`, les ajouter au groupe `Operateurs`. Les comptes administrateurs peuvent régler les seuils depuis `/configuration/`.
+Utilisez le fichier `.env` de la racine. Remplacez les secrets d’exemple avant le premier démarrage et gardez ce fichier privé.
 
-## API
-POST `/api/post` — JSON `{"temp":4.5,"hum":60}` sans authentification de carte. Renvoie HTTP 201 et la mesure. Compatible avec le corps JSON original ESP8266 ; aucun changement nécessaire dans le code Arduino.
-GET `/api/data` — 200 dernières mesures, connexion utilisateur requise.
-GET `/api/incidents` — incidents, connexion requise.
-GET `/api/notifications` — notifications du compte, connexion requise.
+| Variable | Configuration locale |
+| --- | --- |
+| `DB_PASSWORD` | Mot de passe PostgreSQL. Utilisez une valeur aléatoire alphanumérique longue, car Compose l’insère directement dans `DATABASE_URL`. |
+| `SECRET_KEY` | Secret aléatoire propre à Django. |
+| `DEVICE_KEY` | Clé distincte pour les mesures envoyées par HTTP. |
+| `DEBUG`, `ALLOWED_HOSTS` | Gardez `DEBUG=True` pour le développement uniquement. Conservez `localhost,127.0.0.1` et ajoutez l’IP locale du PC pour un téléphone. |
+| `MQTT_USER`, `MQTT_PASSWORD` | Identifiants partagés par Mosquitto, le consommateur MQTT et l’ESP8266. Choisissez un mot de passe distinct. |
+| `MQTT_HOST` | Gardez `mosquitto` pour la communication entre conteneurs. |
+| `NTFY_SERVER`, `NTFY_TOPIC` | Gardez `http://ntfy` et choisissez le sujet des alertes. |
 
-Test API local :
+### 2. Lancer les services
+
 ```powershell
-Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/post' -Method POST -ContentType 'application/json' -Body '{"temp":11.5,"hum":55}'
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail 50 web mqtt
 ```
 
-### Modification minimale du code ESP8266
-```cpp
-const char* serverName = "https://YOUR_USERNAME.pythonanywhere.com/api/post";
-// IMPORTANT: HTTPS nécessite WiFiClientSecure, pas WiFiClient.
-// Utilisez un certificat CA valide avec client.setTrustAnchors(...) selon le firmware.
-// Évitez setInsecure() en production.
-// Aucun header X-Device-Key requis.
+Le service `web` attend que PostgreSQL soit prêt, applique les migrations puis lance Gunicorn. Attendez que Gunicorn écoute sur le port 8000 avant de créer le premier compte.
+
+### 3. Créer le premier administrateur
+
+```powershell
+docker compose exec web python manage.py createsuperuser
 ```
-Le fichier `esp8266_example.ino` utilise HTTP pour les tests locaux. Pour PythonAnywhere, utilisez HTTPS et une validation TLS correcte.
 
-## Déploiement PythonAnywhere
-1. Créer un compte PythonAnywhere et ouvrir une console Bash.
-2. Uploader le projet ou `git clone` dans `/home/YOUR_USERNAME/coldwatch`.
-3. Créer un virtualenv : `mkvirtualenv --python=python3.11 coldwatch-env` (adapter à une version Python disponible), puis `pip install -r requirements.txt`.
-4. Copier `.env.example` en `.env`, définir SECRET_KEY fort, DEBUG=False, ALLOWED_HOSTS=YOUR_USERNAME.pythonanywhere.com, CSRF_TRUSTED_ORIGINS=https://YOUR_USERNAME.pythonanywhere.com.
-5. Configurer `DATABASE_URL` vers une base PostgreSQL **accessible depuis votre compte PythonAnywhere**. La disponibilité PostgreSQL dépend de l'offre; sinon SQLite est disponible pour démonstration.
-6. Exécuter `python manage.py migrate && python manage.py setup_operators && python manage.py createsuperuser && python manage.py collectstatic --noinput`.
-7. Onglet **Web** > Add a new web app > Manual configuration > Python version compatible.
-8. Configurer le virtualenv dans l'onglet Web. Éditer le fichier WSGI :
-```python
-import os,sys
-project='/home/YOUR_USERNAME/coldwatch'
-if project not in sys.path:sys.path.insert(0,project)
-os.environ.setdefault('DJANGO_SETTINGS_MODULE','coldwatch.settings')
-from django.core.wsgi import get_wsgi_application
-application=get_wsgi_application()
+Connectez-vous au [tableau de bord](http://localhost:8000/). Gérez les utilisateurs dans [Comptes](http://localhost:8000/accounts/) et réglez les seuils dans [Configuration](http://localhost:8000/configuration/).
+
+Les administrateurs (superutilisateurs Django ou membres de `ADMIN`) gèrent les comptes et les seuils. Les administrateurs et techniciens (`TECHNICIAN`) actifs reçoivent les notifications internes. La commande historique `setup_operators` crée un groupe `Operateurs` qui ne reçoit pas ces notifications.
+
+## Architecture
+
+| Service Compose | Rôle | Accès depuis le PC |
+| --- | --- | --- |
+| `web` | Django, Django REST Framework, templates et Gunicorn | http://localhost:8000 |
+| `db` | PostgreSQL 16, données persistantes dans le volume `db` | Réseau Docker uniquement |
+| `mosquitto` | Courtier MQTT avec authentification, configuré dans `docker/mosquitto.conf` | TCP 1883 |
+| `mqtt` | Commande Django `mqtt_worker` abonnée à `coldwatch/telemetry` | Aucun port publié |
+| `ntfy` | Diffusion des alertes de température | http://127.0.0.1:8080 sur le PC uniquement |
+
+Les services `web` et `mqtt` utilisent le même code dans `web/`. Les mesures HTTP et MQTT passent par le même traitement dans `web/monitoring/services.py`. Une température hors seuil ouvre un incident et déclenche les notifications internes et une alerte ntfy. Les excursions suivantes alimentent le journal de l’incident jusqu’à sa clôture manuelle.
+
+Pour suivre les alertes sur le PC, ouvrez [ntfy](http://127.0.0.1:8080/) et abonnez-vous au sujet défini dans `NTFY_TOPIC`.
+
+## Envoyer une mesure
+
+### Depuis PowerShell
+
+Saisissez la valeur de `DEVICE_KEY` à l’invite. Ce test enregistre une vraie mesure dans la base du projet et peut déclencher une alerte selon les seuils.
+
+```powershell
+$deviceKey = Read-Host 'DEVICE_KEY'
+Invoke-RestMethod -Uri 'http://localhost:8000/api/post' -Method Post -Headers @{ 'X-Device-Key' = $deviceKey } -ContentType 'application/json' -Body '{"temp":4.5,"hum":60}'
 ```
-9. Reload et visiter `https://YOUR_USERNAME.pythonanywhere.com/`.
-10. Vérifier que votre offre PythonAnywhere permet les connexions sortantes nécessaires depuis le réseau de l'ESP8266 et l'accès à PostgreSQL. Les plans gratuits ont des limitations; vérifier les conditions en vigueur.
 
-## Notes de sécurité / limitations
-- Le point d'ingestion est protégé par clé d'appareil, les pages et lectures API par authentification Django; ne jamais exposer la clé dans une page web publique.
-- La clé est transmise uniquement via HTTPS en production. Ne pas utiliser le `WiFiClient` HTTP original pour une URL HTTPS.
-- Les notifications sont **internes à l'application** (pas d'email/SMS/push). Les 3 opérateurs doivent être configurés.
-- Le statut hors ligne est calculé à l'ouverture/actualisation du tableau de bord; aucune tâche planifiée ne crée de notification de panne réseau.
-- Un incident reste actif jusqu'à clôture manuelle. Les nouvelles mesures hors seuil sont journalisées dans l'incident actif.
-- Les seuils par défaut 2–8 °C sont des exemples, à adapter à l'enceinte et aux produits.
-- Chart.js et Google Fonts sont chargés depuis des CDN externes; connexion internet nécessaire pour les graphiques/polices.
-- SQLite pour développement, PostgreSQL recommandé selon le cahier des charges.
+Une requête valide renvoie HTTP 201 et la mesure créée. Vérifiez sa présence dans [Historique](http://localhost:8000/history/).
 
-## Tests
-`python manage.py test`
+### Depuis l’ESP8266
 
-## Cahier des charges
-Version basée sur le document fourni « ColdWatch — Système intelligent de surveillance d'une enceinte frigorifique ». Le cahier demande React.js; cette livraison utilise des templates Django pour un déploiement PythonAnywhere monolithique, sans build frontend Node.js.
+Dans `esp8266/esp8266.ino`, configurez le Wi-Fi, l’adresse IP locale du PC qui héberge Docker, le port `1883` et les identifiants MQTT du fichier `.env`. Téléversez le programme sur la carte. Elle publie le même JSON sur `coldwatch/telemetry`. Le nom `mosquitto` est interne à Docker.
 
-## Compatibilité ESP8266 et sécurité
-Le point d'entrée `POST /api/post` accepte sans clé le JSON `{"temp":23.3,"hum":47.6}` envoyé par le code Arduino original. Les endpoints de consultation et le tableau de bord conservent l'authentification utilisateur.
+Pour diagnostiquer la réception, lancez `docker compose logs -f mosquitto mqtt`. Appuyez sur Ctrl+C pour quitter les journaux.
 
-**Attention :** cet endpoint est public et accepte des données non authentifiées. Pour un déploiement Internet, n'utilisez pas ce montage pour une surveillance de sécurité critique : un tiers peut envoyer de fausses mesures et déclencher de faux incidents. Prévoir authentification, limitation de débit et HTTPS dans une version de production.
+## Application mobile et API
 
-Pour démarrer localement, utilisez `DATABASE_URL=` vide et une configuration SQLite valide. Si votre copie de `settings.py` construit la base via `dj_database_url`, assurez-vous qu'une URL vide utilise bien SQLite.
+L’application Expo dans `mobile/` se lance séparément avec Node.js et npm. Depuis la racine du dépôt, exécutez les commandes suivantes dans un autre terminal.
+
+```powershell
+Set-Location mobile
+npm ci
+npx expo start
+```
+
+Sur un téléphone connecté au même réseau, indiquez l’URL du PC, par exemple `http://192.168.1.20:8000`. Ajoutez cette IP sans protocole ni port à `ALLOWED_HOSTS`, puis relancez `docker compose up -d` depuis la racine.
+
+| Méthode et chemin | Fonction |
+| --- | --- |
+| `POST /api/login` | Envoyer `username` et `password` pour obtenir un jeton mobile |
+| `POST /api/post` | Enregistrer une mesure avec l’en-tête `X-Device-Key` |
+| `GET /api/data` | Consulter les mesures |
+| `GET /api/analytics` | Consulter les statistiques |
+| `GET /api/incidents` | Lister les incidents |
+| `POST /api/incidents/<id>/action` | Agir sur un incident depuis le mobile |
+| `GET /api/notifications` | Consulter les notifications du compte |
+
+Réservez cette configuration à un réseau de confiance. Les ports 8000 et 1883 sont publiés sans TLS. Ne les exposez pas directement à Internet.
+
+## Maintenance et tests
+
+Exécutez ces commandes depuis la racine, selon le besoin.
+
+| Opération | Commande |
+| --- | --- |
+| Vérifier la configuration Django | `docker compose exec web python manage.py check` |
+| Exécuter les tests Django | `docker compose exec web python manage.py test` |
+| Suivre les journaux | `docker compose logs -f web mqtt mosquitto ntfy` |
+| Appliquer une modification du code de `web/` | `docker compose up -d --build` |
+| Appliquer les changements du fichier `.env` | `docker compose up -d` |
+| Arrêter et retirer les conteneurs en conservant la base | `docker compose down` |
+| Relancer les services | `docker compose up -d` |
+
+Le code est copié dans les images à la construction. Après une modification Python ou HTML, reconstruisez les images avant de lancer les tests.
+
+**Données PostgreSQL** — Modifier `DB_PASSWORD` dans `.env` ne change pas le mot de passe d’une base déjà initialisée. Synchronisez le mot de passe du rôle PostgreSQL avec celui de la configuration. L’option `-v` de `docker compose down` supprime le volume et ses données.

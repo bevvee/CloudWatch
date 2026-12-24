@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.db.models import Q
 from .models import Reading,Incident,Event,Notification,Settings
 from django.contrib.auth.models import User
 from django.conf import settings
@@ -18,7 +19,7 @@ def record_measurement(validated):
   if incident is None:
    incident=Incident.objects.create(reading=reading,title=f'Excursion de température : {reading.temp} °C')
    Event.objects.create(incident=incident,action='created',detail=f'Mesure {reading.id} : {reading.temp} °C; seuils {config.min_temp} à {config.max_temp} °C')
-   operators=list(User.objects.filter(is_active=True,groups__name__in=['MANAGER','TECHNICIAN']).distinct().order_by('id'))
+   operators=list(User.objects.filter(Q(is_superuser=True) | Q(groups__name__in=['ADMIN','TECHNICIAN']), is_active=True).distinct().order_by('id'))
    Notification.objects.bulk_create([Notification(user=u,incident=incident) for u in operators])
    transaction.on_commit(lambda: send_temperature_alert(reading.temp, reading.hum))
   else:
