@@ -24,17 +24,17 @@ python manage.py createsuperuser
 python manage.py runserver 10.9.9.217:8000
 ```
 
-Créer trois comptes actifs dans `/admin/`, les ajouter au groupe `Operateurs`. Les comptes administrateurs peuvent régler les seuils depuis `/configuration/`.
+Créer les comptes via la page Comptes du site : rôle `TECHNICIAN` ou `ADMIN`. Les comptes administrateurs peuvent régler les seuils depuis `/configuration/`.
 
 ## API
-POST `/api/post` — JSON `{"temp":4.5,"hum":60}` sans authentification de carte. Renvoie HTTP 201 et la mesure. Compatible avec le corps JSON original ESP8266 ; aucun changement nécessaire dans le code Arduino.
+POST `/api/post` — JSON `{"temp":4.5,"hum":60}` avec le header `X-Device-Key` correspondant à `DEVICE_KEY`. Renvoie HTTP 201 et la mesure. Compatible avec le corps JSON original ESP8266 ; aucun changement nécessaire dans le code Arduino.
 GET `/api/data` — 200 dernières mesures, connexion utilisateur requise.
 GET `/api/incidents` — incidents, connexion requise.
 GET `/api/notifications` — notifications du compte, connexion requise.
 
 Test API local :
 ```powershell
-Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/post' -Method POST -ContentType 'application/json' -Body '{"temp":11.5,"hum":55}'
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/post' -Method POST -ContentType 'application/json' -Headers @{'X-Device-Key'='<DEVICE_KEY>'} -Body '{"temp":11.5,"hum":55}'
 ```
 
 ### Modification minimale du code ESP8266
@@ -43,7 +43,7 @@ const char* serverName = "https://YOUR_USERNAME.pythonanywhere.com/api/post";
 // IMPORTANT: HTTPS nécessite WiFiClientSecure, pas WiFiClient.
 // Utilisez un certificat CA valide avec client.setTrustAnchors(...) selon le firmware.
 // Évitez setInsecure() en production.
-// Aucun header X-Device-Key requis.
+// Ajouter X-Device-Key pour les requêtes HTTP du capteur.
 ```
 Le fichier `esp8266_example.ino` utilise HTTP pour les tests locaux. Pour PythonAnywhere, utilisez HTTPS et une validation TLS correcte.
 
@@ -84,8 +84,6 @@ application=get_wsgi_application()
 Version basée sur le document fourni « ColdWatch — Système intelligent de surveillance d'une enceinte frigorifique ». Le cahier demande React.js; cette livraison utilise des templates Django pour un déploiement PythonAnywhere monolithique, sans build frontend Node.js.
 
 ## Compatibilité ESP8266 et sécurité
-Le point d'entrée `POST /api/post` accepte sans clé le JSON `{"temp":23.3,"hum":47.6}` envoyé par le code Arduino original. Les endpoints de consultation et le tableau de bord conservent l'authentification utilisateur.
+L'ingestion HTTP exige le header `X-Device-Key` correspondant à `DEVICE_KEY` dans l'environnement du serveur. Le worker MQTT conserve sa configuration existante. Ne pas transmettre de secrets sur une liaison HTTP publique non chiffrée.
 
-**Attention :** cet endpoint est public et accepte des données non authentifiées. Pour un déploiement Internet, n'utilisez pas ce montage pour une surveillance de sécurité critique : un tiers peut envoyer de fausses mesures et déclencher de faux incidents. Prévoir authentification, limitation de débit et HTTPS dans une version de production.
-
-Pour démarrer localement, utilisez `DATABASE_URL=` vide et une configuration SQLite valide. Si votre copie de `settings.py` construit la base via `dj_database_url`, assurez-vous qu'une URL vide utilise bien SQLite.
+Pour la mise à jour web/mobile sur Azure, voir **MOBILE_DEPLOYMENT.md**.

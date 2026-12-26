@@ -1,2 +1,9 @@
 import { Stack } from 'expo-router';
-export default function Layout(){return <Stack screenOptions={{headerStyle:{backgroundColor:'#111827'},headerTintColor:'#fff'}}><Stack.Screen name="index" options={{title:'ColdWatch Alarm'}} /></Stack>}
+import { StatusBar } from 'expo-status-bar';
+
+export default function Layout() {
+  return <>
+    <StatusBar style="light" />
+    <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: '#0b1423' } }} />
+  </>;
+}

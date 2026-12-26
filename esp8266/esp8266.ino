@@ -8,7 +8,7 @@ const char* ssid = "wifi";
 const char* password = "K@r@Te_1965";
 
 // MQTT configuration
-const char* mqtt_server = "192.168.1.33";
+const char* mqtt_server = "172.189.56.50";
 const int mqtt_port = 1883;
 const char* mqtt_user = "coldwatch";
 const char* mqtt_password = "MohammedAmine12354";
@@ -102,7 +102,7 @@ void loop() {
 
   mqtt.loop();
 
-  if (last == 0 || millis() - last >= 6000000) {
+  if (last == 0 || millis() - last >= 300000) {
 
     last = millis();
 

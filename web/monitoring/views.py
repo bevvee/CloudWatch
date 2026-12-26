@@ -18,9 +18,11 @@ from .models import Reading,Incident,Comment,Event,Notification,Settings
 from .serializers import ReadingSerializer,IncidentSerializer,CommentSerializer,NotificationSerializer
 from .services import record_measurement,current_settings
 
-from .roles import is_admin
+from .roles import is_admin, is_technician, mobile_role
+from .incident_workflow import apply_action, WorkflowError
+from .serializers import MobileIncidentSerializer, IncidentDetailSerializer
 
-def operator(user):return user.is_authenticated and user.groups.filter(name='TECHNICIAN').exists() and not user.is_superuser
+def operator(user):return is_technician(user)
 @login_required
 def dashboard(request):
  latest=Reading.objects.first();config=current_settings()
@@ -50,36 +52,36 @@ def configuration(request):
   except (ValueError,KeyError):return render(request,'monitoring/config.html',{'config':config,'can_configure':can_configure,'error':'Valeurs invalides : minimum inférieur au maximum, délai entre 1 et 10080.'})
   config.min_temp=low;config.max_temp=high;config.stale_minutes=stale;config.save();return redirect('dashboard')
  return render(request,'monitoring/config.html',{'config':config,'can_configure':can_configure})
+def _web_action(request, pk, action):
+    try:
+        apply_action(pk, request.user, action, request.POST.get("text", ""))
+    except Incident.DoesNotExist:
+        from django.http import Http404
+        raise Http404
+    except WorkflowError as exc:
+        return HttpResponseForbidden(str(exc)) if exc.status == 403 else render(
+            request, "monitoring/action_error.html", {"error": str(exc), "pk": pk}, status=exc.status)
+    return redirect("incident_detail", pk=pk)
+
+
 @require_POST
 @login_required
-def acknowledge(request,pk):
- if not operator(request.user):return HttpResponseForbidden('Opérateur requis')
- incident=get_object_or_404(Incident,pk=pk)
- if incident.status==Incident.OPEN:
-  message=request.POST.get('text','').strip()
-  if not message or len(message)>2000:return HttpResponseForbidden('Message requis')
-  Comment.objects.create(incident=incident,user=request.user,text=message)
-  incident.status=Incident.ACK;incident.acknowledged_at=timezone.now();incident.acknowledged_by=request.user;incident.save()
-  Event.objects.create(incident=incident,actor=request.user,action='acknowledged',detail=message)
- return redirect('incident_detail',pk=pk)
+def acknowledge(request, pk):
+    return _web_action(request, pk, "acknowledge")
+
+
 @require_POST
 @login_required
-def resolve(request,pk):
- if not operator(request.user):return HttpResponseForbidden('Opérateur requis')
- incident=get_object_or_404(Incident,pk=pk)
- if incident.status!=Incident.RESOLVED:
-  incident.status=Incident.RESOLVED;incident.resolved_at=timezone.now();incident.resolved_by=request.user;incident.save()
-  Event.objects.create(incident=incident,actor=request.user,action='resolved')
- return redirect('incident_detail',pk=pk)
+def resolve(request, pk):
+    return _web_action(request, pk, "resolve")
+
+
 @require_POST
 @login_required
-def comment(request,pk):
- if not operator(request.user):return HttpResponseForbidden('Opérateur requis')
- incident=get_object_or_404(Incident,pk=pk);message=request.POST.get('text','').strip()
- if message and len(message)<=2000:
-  Comment.objects.create(incident=incident,user=request.user,text=message)
-  Event.objects.create(incident=incident,actor=request.user,action='comment',detail=message[:250])
- return redirect('incident_detail',pk=pk)
+def comment(request, pk):
+    return _web_action(request, pk, "comment")
+
+
 @require_POST
 @login_required
 def mark_seen(request,pk):
@@ -107,13 +109,24 @@ def device_post(request):
     )
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
-def api_data(request):return Response({'data':ReadingSerializer(Reading.objects.all()[:200],many=True).data})
+def api_data(request):
+ if isinstance(request.auth, Token) and not operator(request.user):
+  return Response({'detail':'Technicien requis.'},status=403)
+ return Response({'data':ReadingSerializer(Reading.objects.all()[:200],many=True).data})
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
-def api_incidents(request):return Response(IncidentSerializer(Incident.objects.all()[:100],many=True).data)
+def api_incidents(request):
+ if not mobile_role(request.user):
+  return Response({'detail':'Accès refusé.'},status=403)
+ return Response(MobileIncidentSerializer(Incident.objects.select_related('reading','acknowledged_by','resolved_by')[:100],many=True).data)
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
-def api_notifications(request):return Response(NotificationSerializer(Notification.objects.filter(user=request.user)[:100],many=True).data)
+def api_notifications(request):
+ if not mobile_role(request.user):
+  return Response({'detail':'Accès refusé.'},status=403)
+ if isinstance(request.auth, Token) and not operator(request.user):
+  return Response({'detail':'Technicien requis.'},status=403)
+ return Response(NotificationSerializer(Notification.objects.filter(user=request.user)[:100],many=True).data)
 
 from django.contrib.auth.models import User,Group
 from django.contrib.auth.forms import UserCreationForm
@@ -160,15 +173,74 @@ def accounts(request):
             "error": error,
         }
     )
-@api_view(['POST'])
+from rest_framework.decorators import throttle_classes
+from rest_framework.throttling import AnonRateThrottle
+
+
+class MobileLoginThrottle(AnonRateThrottle):
+    rate = "15/min"
+
+
+@api_view(["POST"])
+@authentication_classes([])
 @permission_classes([AllowAny])
+@throttle_classes([MobileLoginThrottle])
 def mobile_login(request):
- user=authenticate(username=request.data.get('username'),password=request.data.get('password'))
- if not user:return Response({'detail':'Invalid credentials'},status=401)
- return Response({'token':Token.objects.get_or_create(user=user)[0].key,'technician':operator(user)})
+    if not isinstance(request.data, dict):
+        return Response({"detail": "Données invalides."}, status=400)
+    username = request.data.get("username")
+    password = request.data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return Response({"detail": "Identifiants invalides."}, status=400)
+    user = authenticate(request, username=username, password=password)
+    if not user:
+        return Response({"detail": "Identifiants invalides."}, status=401)
+    role = mobile_role(user)
+    if not role:
+        return Response({"detail": "Compte non autorisé dans ColdWatch."}, status=403)
+    return Response({
+        "token": Token.objects.get_or_create(user=user)[0].key,
+        "username": user.username, "role": role,
+        "technician": role == "technician",
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def mobile_incident_detail(request, pk):
+    if not mobile_role(request.user):
+        return Response({"detail": "Accès refusé."}, status=403)
+    incident = get_object_or_404(
+        Incident.objects.select_related("reading", "acknowledged_by", "resolved_by")
+        .prefetch_related("comments__user", "events__actor"), pk=pk,
+    )
+    return Response(IncidentDetailSerializer(incident).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def mobile_notification_seen(request, pk):
+    if not operator(request.user):
+        return Response({"detail": "Technicien requis."}, status=403)
+    notification = get_object_or_404(Notification, pk=pk, user=request.user)
+    notification.seen = True
+    notification.save(update_fields=["seen"])
+    return Response({"seen": True})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def mobile_logout(request):
+    if isinstance(request.auth, Token):
+        request.auth.delete()
+    return Response(status=204)
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def analytics(request):
+ if isinstance(request.auth, Token) and not operator(request.user):
+  return Response({'detail':'Technicien requis.'},status=403)
  if 'start_date' in request.query_params or 'end_date' in request.query_params or 'start_time' in request.query_params or 'end_time' in request.query_params:
   start_date=parse_date(request.query_params.get('start_date',''))
   end_date=parse_date(request.query_params.get('end_date',''))
@@ -193,18 +265,15 @@ def analytics(request):
  hours={'1':1,'24':24,'168':168}.get(request.query_params.get('hours'),24)
  rows=list(Reading.objects.filter(created_at__gte=timezone.now()-timedelta(hours=hours)).order_by('-created_at')[:5000]);rows.reverse()
  return Response(ReadingSerializer(rows,many=True).data)
-@api_view(['POST'])
+@api_view(["POST"])
 @permission_classes([IsAuthenticated])
-@transaction.atomic
-def mobile_action(request,pk):
- if not operator(request.user):return Response({'detail':'Forbidden'},status=403)
- incident=get_object_or_404(Incident.objects.select_for_update(),pk=pk)
- message=request.data.get('text','');action=request.data.get('action')
- if not isinstance(message,str) or not message.strip() or len(message)>2000:return Response({'detail':'Message required'},status=400)
- if action=='acknowledge' and incident.status==Incident.OPEN:
-  incident.status=Incident.ACK;incident.acknowledged_by=request.user;incident.acknowledged_at=timezone.now()
- elif action=='resolve' and incident.status==Incident.ACK:
-  incident.status=Incident.RESOLVED;incident.resolved_by=request.user;incident.resolved_at=timezone.now()
- elif action!='comment':return Response({'detail':'Invalid transition'},status=409)
- incident.save();Comment.objects.create(incident=incident,user=request.user,text=message);Event.objects.create(incident=incident,actor=request.user,action=action,detail=message)
- return Response(IncidentSerializer(incident).data)
+def mobile_action(request, pk):
+    if not isinstance(request.data, dict):
+        return Response({"detail": "Données invalides."}, status=400)
+    try:
+        incident = apply_action(pk, request.user, request.data.get("action"), request.data.get("text", ""))
+    except Incident.DoesNotExist:
+        return Response({"detail": "Incident introuvable."}, status=404)
+    except WorkflowError as exc:
+        return Response({"detail": str(exc)}, status=exc.status)
+    return Response(IncidentDetailSerializer(incident).data)

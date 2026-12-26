@@ -1,0 +1,5 @@
+{% extends "monitoring/base.html" %}
+{% block title %}Action impossible{% endblock %}
+{% block content %}
+<section class="panel"><p>{{ error }}</p><a href="{% url 'incident_detail' pk %}">Retour à l'incident</a></section>
+{% endblock %}

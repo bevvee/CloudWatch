@@ -1,3 +1,13 @@
-export type Settings = { server: string; topic: string; token: string };
-export const defaults: Settings = { server: 'https://ntfy.sh', topic: 'replace-with-long-private-topic', token: '' };
-export function streamUrl(s: Settings) { return `${s.server.replace(/\/$/, '')}/${encodeURIComponent(s.topic)}/sse`; }
+export function apiBase(): string {
+  const url = (process.env.EXPO_PUBLIC_API_URL ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+
+  if (!/^https?:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(url)) {
+    throw new Error(
+      'Configurez EXPO_PUBLIC_API_URL avec une URL HTTP ou HTTPS valide.'
+    );
+  }
+
+  return url;
+}

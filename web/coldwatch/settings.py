@@ -44,3 +44,7 @@ COLDWATCH_STALE_MINUTES=int(os.getenv('COLDWATCH_STALE_MINUTES','45'))
 INSTALLED_APPS += ['rest_framework.authtoken']
 REST_FRAMEWORK={'DEFAULT_AUTHENTICATION_CLASSES':['rest_framework.authentication.TokenAuthentication','rest_framework.authentication.SessionAuthentication']}
 DEVICE_KEY=os.getenv('DEVICE_KEY','')
+
+# Set only behind a reverse proxy that overwrites this header; do not expose Django directly.
+if os.getenv("TRUST_HTTPS_PROXY", "False").lower() == "true":
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
