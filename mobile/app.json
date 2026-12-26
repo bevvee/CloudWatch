@@ -7,7 +7,10 @@
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "ios": {
-      "bundleIdentifier": "ma.coldwatch.ntfy"
+      "bundleIdentifier": "ma.coldwatch.ntfy",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "package": "ma.coldwatch.ntfy",
@@ -22,6 +25,17 @@
     ],
     "experiments": {
       "typedRoutes": false
-    }
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "e1521c9f-5634-41dc-8dd1-a6f159bbf5ff"
+      }
+    },
+    "owner": "legendpass"
   }
 }
