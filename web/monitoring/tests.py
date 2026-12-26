@@ -179,3 +179,147 @@ class MobileWorkflowTests(TestCase):
         self.authenticate_as(self.tech, "technician")
         self.assertEqual(self.api.post("/api/logout", {}, format="json").status_code, 204)
         self.assertEqual(self.api.get("/api/incidents").status_code, 401)
+
+
+class MobilePushTests(TestCase):
+    def setUp(self):
+        import uuid
+        from rest_framework.test import APIClient
+        from rest_framework.authtoken.models import Token
+        self.api = APIClient()
+        tech = Group.objects.create(name='TECHNICIAN')
+        admin = Group.objects.create(name='ADMIN')
+        self.tech = User.objects.create_user('pushtech', password='testing-password')
+        self.tech.groups.add(tech)
+        self.admin = User.objects.create_user('pushadmin', password='testing-password')
+        self.admin.groups.add(admin)
+        self.tech_token = Token.objects.create(user=self.tech)
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.installation = str(uuid.uuid4())
+        self.push_token = 'ExponentPushToken[example_TechDevice123]'
+        self.payload = {'installation_id': self.installation, 'push_token': self.push_token}
+        self.authenticate(self.tech_token)
+
+    def authenticate(self, token):
+        self.api.credentials(HTTP_AUTHORIZATION='Token ' + token.key)
+
+    def register(self):
+        return self.api.post('/api/mobile/push-device', self.payload, format='json')
+
+    def create_incident(self):
+        from .services import record_measurement
+        record_measurement({'temp': 12, 'hum': 60})
+        return Incident.objects.first()
+
+    def test_saved_session_profile_and_registration(self):
+        from .models import MobilePushDevice
+        self.assertEqual(self.api.get('/api/me').data['role'], 'technician')
+        self.assertEqual(self.register().status_code, 201)
+        self.assertEqual(self.register().status_code, 200)
+        self.assertEqual(MobilePushDevice.objects.count(), 1)
+        self.assertEqual(self.api.post('/api/mobile/push-device', {'push_token':'bad'}, format='json').status_code, 400)
+        self.authenticate(self.admin_token)
+        self.assertEqual(self.api.get('/api/me').data['role'], 'admin')
+        self.assertEqual(self.register().status_code, 403)
+        self.api.credentials()
+        self.assertEqual(self.api.get('/api/me').status_code, 401)
+
+    def test_only_technician_has_push_queue_and_normal_measurement_sends_none(self):
+        from .models import MobilePushDelivery, MobilePushDevice
+        from .services import record_measurement
+        import uuid
+        self.register()
+        # Simulate previously registered device whose user has since become admin.
+        MobilePushDevice.objects.create(auth_token=self.admin_token, installation_id=uuid.uuid4(), push_token='ExpoPushToken[admin_device]')
+        record_measurement({'temp': 4, 'hum': 50})
+        self.assertEqual(MobilePushDelivery.objects.count(), 0)
+        self.create_incident()
+        record_measurement({'temp': 13, 'hum': 60})
+        self.assertEqual(MobilePushDelivery.objects.count(), 1)
+        self.assertEqual(MobilePushDelivery.objects.first().device.auth_token.user, self.tech)
+
+    def test_ticket_and_receipt_with_custom_sound(self):
+        from .models import MobilePushDelivery
+        from .mobile_push import process_one, PUSH_URL, RECEIPTS_URL
+        from django.utils import timezone
+        self.register()
+        incident = self.create_incident()
+        with patch('monitoring.mobile_push._post', return_value={'status':'ok','id':'ticket-123'}) as post:
+            self.assertTrue(process_one())
+            url, message = post.call_args.args
+            self.assertEqual(url, PUSH_URL)
+            self.assertEqual(message['sound'], 'alarm.wav')
+            self.assertEqual(message['channelId'], 'coldwatch-alerts-v1')
+            self.assertEqual(message['data']['incidentId'], incident.pk)
+            self.assertEqual(message['to'], self.push_token)
+            self.assertNotIn('12', message['body'])
+        job = MobilePushDelivery.objects.get()
+        self.assertEqual(job.status, MobilePushDelivery.TICKET)
+        job.next_attempt_at = timezone.now()
+        job.save()
+        with patch('monitoring.mobile_push._post', return_value={'ticket-123':{'status':'ok'}}) as post:
+            self.assertTrue(process_one())
+            self.assertEqual(post.call_args.args, (RECEIPTS_URL, {'ids':['ticket-123']}))
+        job.refresh_from_db()
+        self.assertEqual(job.status, MobilePushDelivery.ACCEPTED)
+
+    def test_network_retry_and_invalid_destination(self):
+        from .models import MobilePushDelivery, MobilePushDevice
+        from .mobile_push import process_one
+        from django.utils import timezone
+        import requests
+        self.register()
+        self.create_incident()
+        with patch('monitoring.mobile_push._post', side_effect=requests.Timeout):
+            self.assertTrue(process_one())
+        job = MobilePushDelivery.objects.get()
+        self.assertEqual(job.status, MobilePushDelivery.PENDING)
+        self.assertEqual(job.attempts, 1)
+        self.assertGreater(job.next_attempt_at, timezone.now())
+        MobilePushDelivery.objects.update(next_attempt_at=timezone.now())
+        with patch('monitoring.mobile_push._post', return_value={'status':'error','details':{'error':'DeviceNotRegistered'}}):
+            self.assertTrue(process_one())
+        self.assertFalse(MobilePushDevice.objects.exists())
+        self.assertFalse(MobilePushDelivery.objects.exists())
+
+    def test_revocation_and_unregistration(self):
+        from .models import MobilePushDevice, MobilePushDelivery
+        self.register()
+        self.create_incident()
+        self.assertEqual(self.api.post('/api/mobile/push-device/unregister', {'installation_id':self.installation}, format='json').status_code, 204)
+        self.assertFalse(MobilePushDelivery.objects.exists())
+        self.register()
+        self.assertEqual(self.api.post('/api/logout', {}, format='json').status_code, 204)
+        self.assertFalse(MobilePushDevice.objects.exists())
+        self.assertEqual(self.api.get('/api/me').status_code, 401)
+
+    def test_role_change_excludes_pending_delivery(self):
+        from .models import MobilePushDelivery
+        from .mobile_push import process_one
+        self.register()
+        self.create_incident()
+        self.tech.groups.add(Group.objects.get(name='ADMIN'))
+        with patch('monitoring.mobile_push._post') as post:
+            self.assertTrue(process_one())
+            post.assert_not_called()
+        self.assertEqual(MobilePushDelivery.objects.get().status, MobilePushDelivery.SKIPPED)
+
+    def test_resolved_incident_never_sends_queued_alert(self):
+        from .models import MobilePushDelivery
+        from .mobile_push import process_one
+        self.register()
+        incident = self.create_incident()
+        Incident.objects.filter(pk=incident.pk).update(status=Incident.RESOLVED)
+        with patch('monitoring.mobile_push._post') as post:
+            self.assertTrue(process_one())
+            post.assert_not_called()
+        self.assertEqual(MobilePushDelivery.objects.get().status, MobilePushDelivery.SKIPPED)
+
+    def test_device_token_rotation_discards_pending_old_jobs(self):
+        from .models import MobilePushDevice, MobilePushDelivery
+        self.register()
+        self.create_incident()
+        self.payload['push_token'] = 'ExpoPushToken[new_device]'
+        self.assertEqual(self.register().status_code, 201)
+        self.assertEqual(MobilePushDevice.objects.get().push_token, 'ExpoPushToken[new_device]')
+        self.assertFalse(MobilePushDelivery.objects.exists())

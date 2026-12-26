@@ -1,40 +1,22 @@
-# ColdWatch Mobile — Expo
+# ColdWatch — mobile v1.1
 
-Application de suivi des incidents pour les techniciens et administrateurs en lecture seule.
+Application Expo pour techniciens (interventions, commentaires, historique et alertes) et administrateurs (lecture seule). Les comptes sont ceux de Django.
 
-## Configuration
+## Mise en route
+- L'URL HTTPS existante est automatiquement chargée depuis .env pour le développement; les profils EAS preview et production contiennent également la même URL.
+- Projet Expo et identifiants natifs d'origine conservés.
+- Installer les dépendances : npm ci
+- TypeScript : npx tsc --noEmit
+- Développement : npx expo start --clear
+- Une nouvelle **compilation native** est nécessaire pour expo-notifications et expo-secure-store. Le projet signé doit disposer de la configuration APNs/FCM par l'équipe autorisée. Les alertes système distantes doivent être testées sur un téléphone réel avec une nouvelle version native.
 
-```powershell
-Copy-Item .env.example .env
-```
+## Fonctionnement
+Connexion une seule fois, le token d'authentification est conservé dans SecureStore, pas le mot de passe. La session est vérifiée au lancement et lors du retour au premier plan. Une panne réseau conserve la session sauvegardée. Seule une déconnexion volontaire, une révocation du token ou la perte du rôle impose de se reconnecter. SecureStore ne persiste pas la session sur le web.
 
-Modifier le fichier .env :
+Pour les techniciens, accepter les permissions de notifications et de son. Le bandeau indique si le téléphone a été enregistré auprès de Django. Le serveur envoie une notification Expo avec le son alarm.wav pour chaque nouvel incident. Au premier plan, l'alarme répétée existante est conservée. Appuyer sur une notification ouvre le détail. Un compte ADMIN ne reçoit pas d'alertes push.
 
-```dotenv
-EXPO_PUBLIC_API_URL=http://172.189.56.50:8000/
-```
+Le bouton Déconnexion révoque le token Django via le serveur, arrête les futures notifications, et efface le token local. La déconnexion en ligne est requise, et la révocation concerne les appareils partageant ce token. Fermer l'application ne déconnecte pas le technicien.
 
-Utiliser le domaine HTTPS réel du site Django. Aucun paramètre serveur, topic ntfy ou token à saisir dans l'application. Le backend lit NTFY_SERVER et NTFY_TOPIC dans son propre environnement. La réception des alertes mobiles passe par les notifications Django authentifiées, pas par un topic ntfy public.
+Une sonnerie système n'est pas garantie en l'absence de réseau, lorsque le téléphone coupe les notifications, en mode silence/Focus ou après certains arrêts forcés. L'alarme ne peut pas boucler indéfiniment quand l'application est arrêtée.
 
-```bash
-npm ci
-npx tsc --noEmit
-npx expo start --clear
-```
-
-Installer/lancer avec une version Expo compatible avec le SDK du projet. Après une modification de .env, redémarrer Metro ou reconstruire le bundle.
-
-## Comptes et permissions
-
-- TECHNICIAN : incidents, commentaires, journal, acquittement avec message, clôture, historique, alarme.
-- ADMIN / superuser : incidents, commentaires et journal uniquement, en lecture seule.
-- Les identifiants sont ceux du web ; le token d'authentification est généré automatiquement et conservé en mémoire uniquement (reconnexion à chaque relance complète).
-- Déconnexion : effacement local et révocation du token serveur quand le réseau est disponible.
-
-## Alarmes
-
-Le mobile interroge les incidents et les notifications de l'utilisateur toutes les 5 secondes tant qu'il reste en premier plan. L'alarme ne se déclenche que pour les notifications non lues d'incidents ouverts. Couper le son marque les notifications vues. Une déconnexion ou un passage en arrière-plan arrête le son.
-
-Pas de garantie de réception si l'application est fermée ou en arrière-plan. Un service de push natif serait nécessaire pour ces cas.
-
-La procédure de déploiement Azure est dans MOBILE_DEPLOYMENT.md de l'archive web.
+**Installer impérativement la mise à jour backend et démarrer le worker push sur Azure**, voir PUSH_DEPLOYMENT.md dans l'archive backend.

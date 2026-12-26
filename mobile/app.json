@@ -3,7 +3,7 @@
     "name": "ColdWatch",
     "slug": "coldwatch-ntfy",
     "scheme": "coldwatch",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "ios": {
@@ -21,7 +21,17 @@
     },
     "plugins": [
       "expo-router",
-      "expo-asset"
+      "expo-asset",
+      "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "sounds": [
+            "./assets/alarm.wav"
+          ],
+          "defaultChannel": "coldwatch-alerts-v1"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": false

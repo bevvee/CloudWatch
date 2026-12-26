@@ -1,9 +1,12 @@
 from django.urls import path
 from django.contrib.auth import views as auth_views
-from . import views
+from . import views, mobile_push
 urlpatterns=[
  path("accounts/",views.accounts,name="accounts"),
  path("api/login",views.mobile_login),
+ path("api/me",mobile_push.mobile_me),
+ path("api/mobile/push-device",mobile_push.register_device),
+ path("api/mobile/push-device/unregister",mobile_push.unregister_device),
  path("api/logout",views.mobile_logout),
  path("api/incidents/<int:pk>",views.mobile_incident_detail),
  path("api/notifications/<int:pk>/seen",views.mobile_notification_seen),

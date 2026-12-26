@@ -4,6 +4,7 @@ from .models import Reading,Incident,Event,Notification,Settings
 from django.contrib.auth.models import User
 from django.conf import settings
 from .ntfy_service import send_temperature_alert
+from .mobile_push import queue_incident_push
 
 def current_settings():
  obj=Settings.objects.first()
@@ -21,6 +22,7 @@ def record_measurement(validated):
    Event.objects.create(incident=incident,action='created',detail=f'Mesure {reading.id} : {reading.temp} °C; seuils {config.min_temp} à {config.max_temp} °C')
    operators=list(User.objects.filter(Q(is_superuser=True) | Q(groups__name__in=['ADMIN','TECHNICIAN']), is_active=True).distinct().order_by('id'))
    Notification.objects.bulk_create([Notification(user=u,incident=incident) for u in operators])
+   queue_incident_push(incident)
    transaction.on_commit(lambda: send_temperature_alert(reading.temp, reading.hum))
   else:
    Event.objects.create(incident=incident,action='excursion',detail=f'Mesure {reading.id} : {reading.temp} °C')

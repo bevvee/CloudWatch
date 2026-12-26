@@ -43,3 +43,33 @@ class Notification(models.Model):
  seen=models.BooleanField(default=False)
  created_at=models.DateTimeField(auto_now_add=True)
  class Meta:ordering=['-created_at']
+
+
+class MobilePushDevice(models.Model):
+    """One current push destination per app installation and authenticated DRF token."""
+    auth_token = models.ForeignKey('authtoken.Token', on_delete=models.CASCADE, related_name='push_devices')
+    installation_id = models.UUIDField(unique=True)
+    push_token = models.CharField(max_length=220, unique=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class MobilePushDelivery(models.Model):
+    """Durable outbox; Expo tickets/receipts are not proof of device delivery."""
+    PENDING = 'pending'
+    TICKET = 'ticket'
+    ACCEPTED = 'accepted'
+    FAILED = 'failed'
+    SKIPPED = 'skipped'
+    STATES = [(value, value) for value in (PENDING, TICKET, ACCEPTED, FAILED, SKIPPED)]
+    incident = models.ForeignKey(Incident, on_delete=models.CASCADE)
+    device = models.ForeignKey(MobilePushDevice, on_delete=models.CASCADE)
+    status = models.CharField(max_length=16, choices=STATES, default=PENDING)
+    ticket_id = models.CharField(max_length=150, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(db_index=True)
+    last_error = models.CharField(max_length=100, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['incident', 'device'], name='unique_incident_push_device')]
+        indexes = [models.Index(fields=['status', 'next_attempt_at'], name='push_status_due_idx')]

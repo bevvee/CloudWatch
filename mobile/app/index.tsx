@@ -1,12 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator, AppState, BackHandler, FlatList, KeyboardAvoidingView, Platform,
-  Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, Vibration,
+  Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, Vibration, Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
-import { api, ApiError, Action, Detail, Incident, IncidentStatus, Measurement, Notice, Session } from '../src/api';
+import { api, ApiError, Action, Detail, Incident, IncidentStatus, Measurement, Notice, Session, Role } from '../src/api';
+import * as Notifications from 'expo-notifications';
+import { readSessionToken, saveSessionToken, clearSessionToken } from '../src/session';
+import { registerPushDevice, clearDeliveredNotifications } from '../src/push';
 
 const colors = { bg: '#0b1423', card: '#142237', edge: '#263b52', text: '#f2f7ff', muted: '#a4b5c9', cyan: '#63e2ed', green: '#91e2ba', amber: '#ffd18d', red: '#ffb4bb' };
 const labels: Record<IncidentStatus, string> = { open: 'Ouvert', acknowledged: 'Acquitté', resolved: 'Résolu' };
@@ -30,12 +33,70 @@ function Badge({ status }: { status: IncidentStatus }) {
 
 export default function Home() {
   const [session, setSession] = useState<Session | null>(null);
+  const current = useRef<Session | null>(null);
+  const [restoring, setRestoring] = useState(true);
+  const [restoreError, setRestoreError] = useState('');
+  const checking = useRef(false);
+  const epoch = useRef(0);
+
+  async function clearSession() {
+    epoch.current++;
+    current.current = null;
+    setSession(null); setRestoreError('');
+    try { await clearSessionToken(); } catch { /* A revoked token cannot be reused. */ }
+    await clearDeliveredNotifications();
+  }
+
+  async function onLogin(value: Session) {
+    await saveSessionToken(value.token);
+    epoch.current++;
+    current.current = value; setSession(value); setRestoreError('');
+  }
+
+  async function verify(initial = false) {
+    if (checking.current) return;
+    checking.current = true;
+    const run = epoch.current;
+    if (initial) { setRestoring(true); setRestoreError(''); }
+    try {
+      const token = current.current?.token ?? (initial ? await readSessionToken() : null);
+      if (!token || run !== epoch.current) return;
+      const profile = await api<{ username: string; role: Role }>('/api/me', token);
+      if (run !== epoch.current) return;
+      if (!['admin', 'technician'].includes(profile.role)) throw new ApiError(403, 'Compte non autorisé.');
+      const verified = { username: profile.username, role: profile.role, token };
+      current.current = verified; setSession(verified); setRestoreError('');
+    } catch (e) {
+      if (run !== epoch.current) return;
+      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+        await clearSession();
+      } else if (initial) {
+        // Network/backend failure is not logout. Retain the token and retry.
+        setRestoreError('Session non vérifiée. Vérifiez votre connexion puis réessayez.');
+      }
+    } finally {
+      checking.current = false;
+      if (initial) setRestoring(false);
+    }
+  }
+
+  useEffect(() => {
+    void verify(true);
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active' && current.current) void verify(false);
+    });
+    return () => sub.remove();
+  }, []);
+
   return <SafeAreaView style={s.page}>
-    {session ? <Workspace key={session.token} session={session} signOut={() => setSession(null)} /> : <Login onLogin={setSession} />}
+    {restoring ? <View style={s.login}><ActivityIndicator color={colors.cyan} /><Text style={s.muted}>Restauration de votre session…</Text></View>
+      : restoreError ? <View style={s.login}><Text style={s.heading}>Connexion au serveur</Text><Text style={s.muted}>{restoreError}</Text><Button title="Réessayer" onPress={() => { void verify(true); }} /></View>
+      : session ? <Workspace key={session.token + ':' + session.role} session={session} signOut={clearSession} verifyRole={() => verify(false)} />
+      : <Login onLogin={onLogin} />}
   </SafeAreaView>;
 }
 
-function Login({ onLogin }: { onLogin: (session: Session) => void }) {
+function Login({ onLogin }: { onLogin: (session: Session) => Promise<void> }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -47,7 +108,7 @@ function Login({ onLogin }: { onLogin: (session: Session) => void }) {
     try {
       const result = await api<Session>('/api/login', undefined, { username: username.trim(), password });
       if (!result.token || !['admin', 'technician'].includes(result.role)) throw new Error('Compte non autorisé.');
-      setPassword(''); onLogin(result);
+      await onLogin(result); setPassword('');
     } catch (e) { setError(errorText(e)); } finally { setLoading(false); }
   }
 
@@ -72,7 +133,7 @@ function Login({ onLogin }: { onLogin: (session: Session) => void }) {
   </KeyboardAvoidingView>;
 }
 
-function Workspace({ session, signOut }: { session: Session; signOut: () => void }) {
+function Workspace({ session, signOut, verifyRole }: { session: Session; signOut: () => Promise<void>; verifyRole: () => Promise<void> }) {
   const tech = session.role === 'technician';
   const [rows, setRows] = useState<Incident[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
@@ -87,6 +148,10 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
   const [alarmRows, setAlarmRows] = useState<Notice[]>([]);
   const [muting, setMuting] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
+  const [pushState, setPushState] = useState<'checking' | 'registered' | 'denied' | 'unsupported' | 'error'>('checking');
+  const [pushError, setPushError] = useState('');
+  const registering = useRef(false);
+  const prompted = useRef(false);
   const player = useAudioPlayer(require('../assets/alarm.wav'));
   const heard = useRef(new Set<number>());
   const inFlight = useRef(false);
@@ -96,7 +161,8 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
   const logoutPending = useRef(false);
 
   function fail(e: unknown) {
-    if (e instanceof ApiError && e.status === 401) { signOut(); return; }
+    if (e instanceof ApiError && e.status === 401) { void signOut(); return; }
+    if (e instanceof ApiError && e.status === 403) void verifyRole();
     if (alive.current) { setError(errorText(e)); setConnected(false); }
   }
   async function refresh() {
@@ -122,6 +188,23 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
     }
   }
 
+  async function registerAlerts(ask = false) {
+    if (!tech || registering.current || logoutPending.current) return;
+    registering.current = true;
+    setPushState('checking'); setPushError('');
+    try {
+      const status = await registerPushDevice(
+        session.token, ask, () => alive.current && !logoutPending.current
+      );
+      if (alive.current && !logoutPending.current) setPushState(status);
+    } catch (e) {
+      if (alive.current && !logoutPending.current) {
+        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) fail(e);
+        setPushState('error'); setPushError(errorText(e));
+      }
+    } finally { registering.current = false; }
+  }
+
   useEffect(() => {
     alive.current = true;
     const sub = AppState.addEventListener('change', state => setForeground(state === 'active'));
@@ -133,6 +216,36 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
     const id = setInterval(() => { void refresh(); }, 5000);
     return () => clearInterval(id);
   }, [foreground]);
+  useEffect(() => {
+    if (!foreground || !tech) return;
+    const shouldAsk = !prompted.current;
+    prompted.current = true;
+    void registerAlerts(shouldAsk);
+  }, [foreground, tech]);
+
+  useEffect(() => {
+    if (Platform.OS === 'web' || !tech) return;
+    const tokenListener = Notifications.addPushTokenListener(() => { void registerAlerts(false); });
+    const messageListener = Notifications.addNotificationReceivedListener(() => { void refresh(); });
+    let active = true;
+    const handleResponse = (response: Notifications.NotificationResponse | null) => {
+      if (!active || !response || logoutPending.current) return;
+      const data = response.notification.request.content.data;
+      const id = Number(data?.incidentId);
+      if (data?.type === 'coldwatch_incident' && Number.isSafeInteger(id) && id > 0) {
+        setView('incidents'); setSelected(id);
+        void refresh();
+      }
+      void Notifications.clearLastNotificationResponseAsync().catch(() => {});
+    };
+    const responseListener = Notifications.addNotificationResponseReceivedListener(handleResponse);
+    void Notifications.getLastNotificationResponseAsync().then(handleResponse).catch(() => {});
+    return () => {
+      active = false;
+      tokenListener.remove(); messageListener.remove(); responseListener.remove();
+    };
+  }, [tech, session.token]);
+
   useEffect(() => {
     if (!tech || !foreground) return;
     let live = true;
@@ -189,8 +302,16 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
   async function logout() {
     if (logoutPending.current) return;
     logoutPending.current = true; setLogoutBusy(true);
-    try { await api('/api/logout', session.token, {}); } catch { /* Local session is discarded even if offline. */ }
-    signOut();
+    try {
+      await api('/api/logout', session.token, {});
+      await signOut();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) { await signOut(); return; }
+      if (alive.current) {
+        setError('Déconnexion impossible hors ligne. Réessayez pour arrêter les alertes sur le serveur.');
+        logoutPending.current = false; setLogoutBusy(false);
+      }
+    }
   }
 
   const shown = rows.filter(i => filter === 'all' || i.status === filter);
@@ -201,12 +322,17 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
         <Text style={s.topBrand}>❄ Cold<Text style={{ color: colors.cyan }}>Watch</Text></Text>
         <Text style={s.muted}>{session.username} · {tech ? 'Technicien' : 'Administrateur (lecture seule)'}</Text>
       </View>
-      <Pressable accessibilityRole="button" disabled={logoutBusy} onPress={logout}><Text style={s.link}>{logoutBusy ? '…' : 'Quitter'}</Text></Pressable>
+      <Pressable accessibilityRole="button" disabled={logoutBusy} onPress={logout}><Text style={s.link}>{logoutBusy ? '…' : 'Déconnexion'}</Text></Pressable>
     </View>
     {!!error && <Text style={[s.error, { marginHorizontal: 18 }]}>{error}</Text>}
     {tech && <View style={s.statusStrip}>
       <Text style={{ color: connected ? colors.green : colors.amber, fontWeight: '600' }}>● {connected ? 'Alertes actives' : 'Connexion en attente'}</Text>
-      <Text style={s.small}>Premier plan uniquement</Text>
+      <Text style={s.small}>{pushState === 'registered' ? 'Appareil enregistré pour les notifications en arrière-plan' : pushState === 'checking' ? 'Configuration des notifications…' : pushState === 'denied' ? 'Notifications sonores non autorisées' : pushState === 'unsupported' ? 'Notifications système indisponibles sur cette plateforme' : 'Notifications système non configurées'}</Text>
+      {!!pushError && <Text style={s.error}>{pushError}</Text>}
+      {(pushState === 'denied' || pushState === 'error') && <View style={s.row}>
+        <Button title="Réessayer" variant="secondary" onPress={() => { void registerAlerts(true); }} />
+        {pushState === 'denied' && Platform.OS !== 'web' && <Button title="Réglages" variant="secondary" onPress={() => { void Linking.openSettings(); }} />}
+      </View>}
     </View>}
     {tech && alarmRows.length > 0 && <View style={[s.card, s.alarm, { margin: 12 }]}>
       <Text style={s.error}>ALERTE · {alarmRows.length} incident(s) ouvert(s)</Text>
